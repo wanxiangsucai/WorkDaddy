@@ -13411,7 +13411,7 @@ function handleApi(req, res) {
       version: DAEMON_VERSION,
       appVersion: appVersion,
       license: 'AGPL-3.0',
-      repository: 'https://github.com/Ghost64847/WorkDaddy',
+      repository: 'https://github.com/wanxiangsucai/WorkDaddy',
       principle: '本机回环 CDP 注入 · 不改官方安装包',
       platform: IS_WIN ? 'Windows 10+（x64）' : IS_MAC ? 'macOS 11+' : 'Linux',
       author: WORKDADDY_INSTALL_NAME,
