@@ -1622,8 +1622,9 @@ function applyUpdateOnce() {
       markAttemptFailure(error, 'unsupported-artifact');
       return Promise.reject(error);
     }
-    const expectedAsset = updatePrefix + `Setup-${updateState.latest}.exe`;
-    if (String(updateState.assetName || '').toLowerCase() !== expectedAsset.toLowerCase()) {
+    const assetCandidates = [`Setup-${updateState.latest}.exe`, `Setup-v${updateState.latest}.exe`, `Setup-bl-v${updateState.latest}.exe`]
+      .map((suffix) => (updatePrefix + suffix).toLowerCase());
+    if (!assetCandidates.includes(String(updateState.assetName || '').toLowerCase())) {
       const error = new Error('安装包名称与目标 profile 或版本不一致');
       markAttemptFailure(error, 'artifact-identity');
       return Promise.reject(error);
