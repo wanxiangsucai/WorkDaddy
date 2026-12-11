@@ -757,7 +757,7 @@ async function selectCdpPort(logFn = log) {
  * 写 apply-update.sh 由独立脚本接管替换（运行中的 app 无法自删，必须由外部脚本完成）→ relaunch。
  */
 const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || 'wanxiangsucai/WorkDaddy';
-const GITEE_REPO = process.env.WBSWITCH_GITEE_REPO || 'wanxiangsucai/WorkDaddy';
+const GITEE_REPO = process.env.WBSWITCH_GITEE_REPO || 'blansj_admin/work-daddy';
 // 更新源按顺序尝试：GitHub 优先，失败时降级到 Gitee 镜像。检测与下载始终使用
 // 同一个源；下载 URL 只允许从该源的白名单 origin 派生，不信任响应里的任意 URL。
 const UPDATE_SOURCES = [
