@@ -1,0 +1,4 @@
+# 构建产物与运行时（构建脚本自动下载）
+release/
+scripts/runtime/
+*.log
