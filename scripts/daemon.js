@@ -758,11 +758,12 @@ async function selectCdpPort(logFn = log) {
  */
 const UPDATE_REPO = process.env.WBSWITCH_UPDATE_REPO || 'wanxiangsucai/WorkDaddy';
 const GITEE_REPO = process.env.WBSWITCH_GITEE_REPO || 'blansj_admin/work-daddy';
+const GITEE_TOKEN = process.env.WBSWITCH_GITEE_TOKEN || ''; // 可选：Gitee API 匿名受限的网络环境可配置令牌
 // 更新源按顺序尝试：GitHub 优先，失败时降级到 Gitee 镜像。检测与下载始终使用
 // 同一个源；下载 URL 只允许从该源的白名单 origin 派生，不信任响应里的任意 URL。
 const UPDATE_SOURCES = [
   { id: 'github', api: `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, downloadRoot: `https://github.com/${UPDATE_REPO}/releases/download` },
-  { id: 'gitee', api: `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/latest`, downloadRoot: `https://gitee.com/${GITEE_REPO}/releases/download` },
+  { id: 'gitee', api: `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/latest${GITEE_TOKEN ? `?access_token=${encodeURIComponent(GITEE_TOKEN)}` : ''}`, downloadRoot: `https://gitee.com/${GITEE_REPO}/releases/download` },
 ];
 const UPDATE_API = UPDATE_SOURCES[0].api; // 首选源（日志/调试兼容保留）
 const UPDATE_CHECK_INTERVAL = 6 * 3600 * 1000; // 每 6 小时检查一次（GitHub 未认证限流 60 次/h）
@@ -963,9 +964,9 @@ function selectUpdateAsset(source, rel) {
   const matches = (asset, suffix) => asset.name.startsWith(packageName + '-') &&
     new RegExp('^' + packageName + '-' + suffix + '$', 'i').test(asset.name);
   return IS_WIN
-    ? (assets.find(a=>matches(a, 'Setup-(?:bl-)?\\d+\\.\\d+\\.\\d+\\.exe')) ||
-       assets.find(a=>matches(a, '(?:bl-)?\\d+\\.\\d+\\.\\d+-win64\\.zip')) || null)
-    : (assets.find(a=>matches(a, '(?:bl-)?\\d+\\.\\d+\\.\\d+\\.dmg')) || null);
+    ? (assets.find(a=>matches(a, 'Setup-(?:bl-)?v?\\d+\\.\\d+\\.\\d+\\.exe')) ||
+       assets.find(a=>matches(a, '(?:Portable-)?(?:bl-)?v?\\d+\\.\\d+\\.\\d+(?:-win64)?\\.zip')) || null)
+    : (assets.find(a=>matches(a, '(?:bl-)?v?\\d+\\.\\d+\\.\\d+\\.dmg')) || null);
 }
 
 function makeUpdateCandidate(source, rel, order) {
