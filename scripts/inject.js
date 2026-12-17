@@ -18430,7 +18430,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 // （无需重启/刷新），"重启后生效"只适用于 WorkBuddy 文件替换且 CDP 刷新失败的场景。
                 toast(
                   automationError ? '已切换为「' + (r.nickname || r.uid) + '」，' + automationError : r.reloaded
-                    ? (automationChanged ? '已切换为「' + (r.nickname || r.uid) + '」，' + t('已同步定时任务') : autoCopy && autoCopy.jobId ? '已切换为「' + (r.nickname || r.uid) + '」，正在同步已标记会话…' : '已切换为「' + (r.nickname || r.uid) + '」，开始领取积分…')
+                    ? (automationChanged ? '已切换为「' + (r.nickname || r.uid) + '」，' + (typeof wbsTranslateString === 'function' ? wbsTranslateString('已同步定时任务', WBS_LANGUAGE) : '已同步定时任务') : autoCopy && autoCopy.jobId ? '已切换为「' + (r.nickname || r.uid) + '」，正在同步已标记会话…' : '已切换为「' + (r.nickname || r.uid) + '」，开始领取积分…')
                     : (r.hint || '已切换为「' + (r.nickname || r.uid) + '」，重启后生效'),
                   !!automationError,
                   root
