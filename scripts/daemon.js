@@ -566,8 +566,10 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         （contain）加拖拽期图层提升（will-change），CodeBuddy 重页面不再跟随重排。
 // SemVer 2.0.1：PATCH 只放修复；兼容新增功能用 MINOR（1.3.0 起按此执行）。
 // 2.0.1：修复切换账号成功后误报「t is not defined」（inject.js render 作用域内未定义的翻译函数）。
-const DAEMON_VERSION = '2.0.1';
-const DAEMON_BUILD_ID = 'release-2.0.1-binglan';
+// 2.0.2：自动更新下载加入多源回退——GitHub CDN 超时/断连/校验失败时自动切到 Gitee 镜像，
+//        候选来自 checkUpdate 收集的所有源；连接 15s、响应空闲 30s 超时即切源；成功源记为粘性优先。
+const DAEMON_VERSION = '2.0.2';
+const DAEMON_BUILD_ID = 'release-2.0.2-binglan';
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
@@ -791,6 +793,8 @@ const updateState = {
   checkedAt: 0,
   attemptId: null,
   source: null, // 本次/上次检查成功的更新源（github | gitee），用于粘性优先与面板展示
+  releaseTag: null, // 2.0.2：发布 tag，用于旧缓存派生镜像下载地址
+  downloadCandidates: [], // 2.0.2：同版本所有可用源的下载候选，下载阶段逐个尝试、失败自动回退
 };
 let updateTimer = null;
 let updateDownloadPromise = null;
@@ -1024,6 +1028,17 @@ function checkUpdate(force) {
         candidate && candidate.asset && semverCompare(candidate.latest, latestCandidate.latest) === 0
       ));
       const selectedCandidate = packageCandidate || latestCandidate;
+      // 2.0.2：收集所有源上「同版本、带安装包」的下载候选，供下载阶段失败自动回退。
+      // 顺序按 updateSourceOrder：粘性/首选源在前，其余源兜底；每个候选自带 origin 白名单 URL 与 SHA-256。
+      updateState.downloadCandidates = candidates
+        .filter((c) => c && c.asset && c.dmgUrl && c.dmgSha256 && semverCompare(c.latest, latestCandidate.latest) === 0)
+        .map((c) => ({ id: c.source.id, url: c.dmgUrl, sha256: c.dmgSha256, size: c.dmgSize, assetName: c.asset.name }));
+      // 若选中的源恰好没有带包候选（例如它只报版本），把 dmgUrl 代表的候选提到队首。
+      const headIndex = updateState.downloadCandidates.findIndex((c) => c.url === packageCandidate?.dmgUrl);
+      if (headIndex > 0) {
+        const head = updateState.downloadCandidates.splice(headIndex, 1)[0];
+        updateState.downloadCandidates.unshift(head);
+      }
       updateState.latest = latestCandidate.latest;
       updateState.hasUpdate = semverCompare(latestCandidate.latest, DAEMON_VERSION) > 0;
       updateState.source = selectedCandidate.source.id;
@@ -1039,7 +1054,7 @@ function checkUpdate(force) {
       updateState.status = 'idle';
       updateState.message = updateState.hasUpdate ? '发现新版本 v' + latestCandidate.latest : '已是最新版本';
       // 缓存发布信息（含成功的更新源），不缓存依赖当前运行版本的判断结果。
-      try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify({ latest: latestCandidate.latest, source: updateState.source, dmgUrl: updateState.dmgUrl, dmgSize: updateState.dmgSize, dmgSha256: updateState.dmgSha256, assetName: updateState.assetName, notes: updateState.notes, checkedAt: updateState.checkedAt })); } catch (_) {}
+      try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify({ latest: latestCandidate.latest, source: updateState.source, dmgUrl: updateState.dmgUrl, dmgSize: updateState.dmgSize, dmgSha256: updateState.dmgSha256, assetName: updateState.assetName, downloadCandidates: updateState.downloadCandidates, notes: updateState.notes, checkedAt: updateState.checkedAt })); } catch (_) {}
       log(`[update] 检查完成: source=${updateState.source} latest=${latestCandidate.latest} hasUpdate=${updateState.hasUpdate} (current=${DAEMON_VERSION})`);
       updateDebug('check-result', { source: updateState.source, current: DAEMON_VERSION, latest: latestCandidate.latest, hasUpdate: updateState.hasUpdate, assetName: updateState.assetName, assetSize: updateState.dmgSize, assetSha256: updateState.dmgSha256 });
       return updateState;
@@ -1060,6 +1075,9 @@ function checkUpdate(force) {
         updateState.dmgSize = Number(c.dmgSize) || 0;
         updateState.assetName = c.assetName || null;
         updateState.dmgSha256 = normalizeAssetSha256(c.dmgSha256) || parseSha256Map(c.notes)[c.assetName] || parseSha256(c.notes);
+        updateState.downloadCandidates = Array.isArray(c.downloadCandidates)
+          ? c.downloadCandidates
+          : (updateState.dmgUrl ? [{ id: updateState.source || 'github', url: updateState.dmgUrl, sha256: updateState.dmgSha256, size: updateState.dmgSize, assetName: updateState.assetName }] : []);
         updateState.notes = c.notes;
         updateState.checkedAt = c.checkedAt || Date.now();
         if (UPDATE_SOURCES.some((s) => s.id === c.source)) updateState.source = c.source;
@@ -1081,7 +1099,14 @@ function downloadUpdate() {
 }
 
 function downloadUpdateInternal() {
-  if (!updateState.dmgUrl) {
+  // 2.0.2：候选列表 = check 阶段收集的所有源（GitHub/Gitee）上同版本的下载项。
+  // 逐个尝试，任一源超时/断连/校验失败都自动切到下一个源，避免单一 CDN 故障卡死自动更新。
+  const candidates = (Array.isArray(updateState.downloadCandidates) && updateState.downloadCandidates.length)
+    ? updateState.downloadCandidates.slice()
+    : (updateState.dmgUrl
+        ? [{ id: updateState.source || 'github', url: updateState.dmgUrl, sha256: expectedUpdateSha256(), size: updateState.dmgSize, assetName: updateState.assetName }]
+        : []);
+  if (!candidates.length) {
     updateDebug('download-error', { error: '无可用安装包', latest: updateState.latest, assetName: updateState.assetName });
     return Promise.reject(new Error('无可用安装包'));
   }
@@ -1089,24 +1114,23 @@ function downloadUpdateInternal() {
   updateState.downloaded = false;
   updateState.error = null;
   updateState.downloadedBytes = 0;
-  updateState.totalBytes = Number(updateState.dmgSize) || 0;
+  updateState.totalBytes = Number(candidates[0].size) || Number(updateState.dmgSize) || 0;
   updateState.downloadRate = 0;
   updateState.etaSeconds = null;
   const ext = IS_WIN ? (/\.exe$/i.test(updateState.assetName || '') ? '.exe' : '.zip') : '.dmg';
   const updatePrefix = (PROFILE.packageName || (PROFILE.id === 'workbuddy-ai' ? 'WorkDaddy-AI' : 'WorkDaddy')) + '-';
   const target = path.join(UPDATE_DIR, updatePrefix + updateState.latest + ext);
-  const tempTarget = target + '.part.' + process.pid + '.' + crypto.randomBytes(8).toString('hex');
-  const expectSha = expectedUpdateSha256();
+  const expectSha = (candidates.find((c) => c.sha256) || {}).sha256 || expectedUpdateSha256();
   updateDebug('download-start', {
     latest: updateState.latest,
     assetName: updateState.assetName,
     target: path.basename(target),
-    tempTarget: path.basename(tempTarget),
     expectedSha256: expectSha,
-    expectedSize: updateState.dmgSize,
+    expectedSize: updateState.totalBytes,
+    sources: candidates.map((c) => c.id),
   });
   if (!expectSha) {
-    // Gitee 资产没有 asset.digest，哈希来自 Release notes 里的逐文件 SHA-256。
+    // 任一源都未提供可信 SHA-256（GitHub digest 缺失时回退 Gitee notes 里的逐文件哈希）。
     const error = new Error('发布未提供可信的 SHA-256，已停止更新');
     updateState.status = 'error';
     updateState.error = error.message;
@@ -1114,6 +1138,7 @@ function downloadUpdateInternal() {
     updateDebug('download-error', { stage: 'preflight', error: error.message, target: path.basename(target) });
     return Promise.reject(error);
   }
+  // 缓存命中：本地已有通过校验的文件则直接复用；残缺缓存丢弃后重新下载。
   if (fs.existsSync(target)) {
     const checked = validateUpdateArtifact(target, expectSha);
     if (checked.ok) {
@@ -1134,95 +1159,128 @@ function downloadUpdateInternal() {
   updateState.status = 'downloading';
   updateState.progress = 0;
   updateState.message = '正在下载安装包…';
-  return new Promise((resolve, reject) => {
-    const mod = require('https');
+
+  // 单源下载：流式写入临时文件 + SHA-256 校验；失败清理临时文件并向上抛出，由外层切换源。
+  const downloadFromSource = (candidate, expect) => new Promise((resolve, reject) => {
+    const tempTarget = target + '.part.' + process.pid + '.' + crypto.randomBytes(8).toString('hex');
     const cleanupTemp = () => { try { fs.unlinkSync(tempTarget); } catch (_) {} };
     let settled = false;
-    const failDownload = (error) => {
+    const fail = (error) => {
       if (settled) return;
       settled = true;
       cleanupTemp();
-      updateState.status = 'error';
-      updateState.error = error && error.message ? error.message : String(error);
-      updateState.message = '下载安装包失败';
       const failure = error instanceof Error ? error : new Error(String(error));
-      log(`[update] 下载失败 stage=stream target=${path.basename(target)} temp=${path.basename(tempTarget)}: ${failure.message}`);
-      updateDebug('download-error', { stage: 'stream', error: failure.message, target: path.basename(target), tempTarget: path.basename(tempTarget) });
+      log(`[update] 源 ${candidate.id} 下载失败: ${failure.message}`);
+      updateDebug('download-source-failed', { source: candidate.id, url: candidate.url, error: failure.message, target: path.basename(target) });
       reject(failure);
     };
-    mod.get(updateState.dmgUrl, { headers: { 'User-Agent': 'WorkDaddy/' + DAEMON_VERSION } }, (res) => {
-      updateDebug('download-response', { statusCode: res.statusCode, contentType: res.headers['content-type'] || null, contentLength: res.headers['content-length'] || null, target: path.basename(target) });
-      if (res.statusCode >= 400) return failDownload(new Error('下载失败 HTTP ' + res.statusCode));
-      if ((res.statusCode >= 300) && res.headers.location) {
-        // 跟随重定向（GitHub 资产会 302 到 objects.githubusercontent.com）
-        updateState.dmgUrl = res.headers.location;
-        resolve(downloadUpdateInternal());
-        res.resume();
-        return;
-      }
-      const contentType = String(res.headers['content-type'] || '').toLowerCase();
-      if (IS_MAC && /text\/html|application\/json/.test(contentType)) {
-        res.resume();
-        return failDownload(new Error(`下载响应不是 DMG (content-type=${contentType})`));
-      }
-      const total = parseInt(res.headers['content-length'] || '0', 10) || updateState.dmgSize;
-      let received = 0;
-      let lastDebugProgress = -1;
-      const startedAt = Date.now();
-      updateState.totalBytes = total || 0;
-      const out = fs.createWriteStream(tempTarget, { flags: 'wx' });
-      res.on('data', (c) => {
-        received += c.length;
-        updateState.downloadedBytes = received;
-        const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
-        updateState.downloadRate = Math.round(received / elapsed);
-        if (total) {
-          updateState.progress = Math.min(99, Math.round((received / total) * 100));
-          updateState.etaSeconds = updateState.downloadRate > 0 ? Math.max(0, Math.ceil((total - received) / updateState.downloadRate)) : null;
-          if (updateState.progress >= lastDebugProgress + 10) {
-            lastDebugProgress = updateState.progress;
-            updateDebug('download-progress', { progress: updateState.progress, downloadedBytes: received, totalBytes: total, downloadRate: updateState.downloadRate, etaSeconds: updateState.etaSeconds });
+    const startRequest = (url, hops) => {
+      const protocol = String(url).startsWith('https:') ? require('https') : require('http');
+      let connectTimer = null;
+      const req = protocol.get(url, { headers: { 'User-Agent': 'WorkDaddy/' + DAEMON_VERSION } }, (res) => {
+        if (connectTimer) clearTimeout(connectTimer);
+        updateDebug('download-response', { source: candidate.id, statusCode: res.statusCode, contentType: res.headers['content-type'] || null, contentLength: res.headers['content-length'] || null, target: path.basename(target) });
+        if (res.statusCode >= 400) { res.resume(); return fail(new Error('下载失败 HTTP ' + res.statusCode)); }
+        if (res.statusCode >= 300 && res.headers.location) {
+          res.resume();
+          if (hops >= 5) return fail(new Error('重定向次数过多'));
+          return startRequest(res.headers.location, hops + 1);
+        }
+        const contentType = String(res.headers['content-type'] || '').toLowerCase();
+        if (IS_MAC && /text\/html|application\/json/.test(contentType)) {
+          res.resume();
+          return fail(new Error(`下载响应不是 DMG (content-type=${contentType})`));
+        }
+        const total = parseInt(res.headers['content-length'] || '0', 10) || Number(candidate.size) || 0;
+        let received = 0;
+        let lastDebugProgress = -1;
+        const startedAt = Date.now();
+        updateState.totalBytes = total || 0;
+        const out = fs.createWriteStream(tempTarget, { flags: 'wx' });
+        res.on('data', (c) => {
+          received += c.length;
+          updateState.downloadedBytes = received;
+          const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+          updateState.downloadRate = Math.round(received / elapsed);
+          if (total) {
+            updateState.progress = Math.min(99, Math.round((received / total) * 100));
+            updateState.etaSeconds = updateState.downloadRate > 0 ? Math.max(0, Math.ceil((total - received) / updateState.downloadRate)) : null;
+            if (updateState.progress >= lastDebugProgress + 10) {
+              lastDebugProgress = updateState.progress;
+              updateDebug('download-progress', { source: candidate.id, progress: updateState.progress, downloadedBytes: received, totalBytes: total, downloadRate: updateState.downloadRate, etaSeconds: updateState.etaSeconds });
+            }
           }
-        }
-      });
-      res.pipe(out);
-      out.on('finish', () => {
-        updateState.progress = 100;
-        updateState.status = 'verifying';
-        updateState.message = '校验安装包…';
-        const checked = validateUpdateArtifact(tempTarget, expectSha);
-        if (!checked.ok) {
+        });
+        res.pipe(out);
+        out.on('finish', () => {
+          updateState.progress = 100;
+          updateState.status = 'verifying';
+          updateState.message = '校验安装包…';
+          const checked = validateUpdateArtifact(tempTarget, expect);
+          if (!checked.ok) {
+            settled = true;
+            cleanupTemp();
+            log(`[update] 源 ${candidate.id} 校验失败: ${checked.reason}`);
+            return reject(new Error(checked.reason));
+          }
+          try {
+            fs.renameSync(tempTarget, target);
+          } catch (error) {
+            return fail(new Error('安装包落盘失败: ' + error.message));
+          }
           settled = true;
-          cleanupTemp();
-          updateState.status = 'error';
-          updateState.error = checked.reason;
-          updateState.message = '安装包校验失败，已删除损坏包';
-          log(`[update] 下载失败 stage=verify target=${path.basename(target)} temp=${path.basename(tempTarget)}: ${checked.reason}`);
-          return reject(new Error(checked.reason));
-        }
-        try {
-          fs.renameSync(tempTarget, target);
-        } catch (error) {
-          return failDownload(new Error('安装包落盘失败: ' + error.message));
-        }
-        settled = true;
-        updateState.downloaded = true;
-        updateState.status = 'idle';
-        updateState.downloadedBytes = checked.size || received;
-        updateState.totalBytes = updateState.downloadedBytes;
-        updateState.downloadRate = 0;
-        updateState.etaSeconds = 0;
-        updateState.message = '安装包已就绪（校验通过）';
-        log(`[update] 下载完成 ${target} sha256=${checked.digest}`);
-        updateDebug('download-verified', { target: path.basename(target), size: received, sha256: checked.digest });
-        resolve(target);
+          updateDebug('download-verified', { source: candidate.id, target: path.basename(target), size: received, sha256: checked.digest });
+          resolve(checked.size || received);
+        });
+        out.on('error', fail);
+        res.on('error', fail);
       });
-      out.on('error', failDownload);
-      res.on('error', failDownload);
-    }).on('error', failDownload);
+      req.on('error', (error) => { if (connectTimer) clearTimeout(connectTimer); fail(error); });
+      // 连接阶段 15s、响应空闲 30s 无数据即认定该源不可用，切换下一个源。
+      req.setTimeout(30000, () => req.destroy(new Error('下载源响应超时')));
+      connectTimer = setTimeout(() => req.destroy(new Error('连接更新源超时')), 15000);
+    };
+    startRequest(candidate.url, 0);
   });
-}
 
+  // 依次尝试候选源；成功后把该源记为粘性优先源，失败则切换下一个源。
+  const tryCandidates = (index) => {
+    if (index >= candidates.length) {
+      updateState.status = 'error';
+      updateState.error = '所有更新源均下载失败';
+      updateState.message = '下载安装包失败（所有更新源均不可用）';
+      updateDebug('download-error', { stage: 'all-sources-failed', latest: updateState.latest, sources: candidates.map((c) => c.id) });
+      return Promise.reject(new Error(updateState.error));
+    }
+    const candidate = candidates[index];
+    updateState.message = candidates.length > 1 ? `正在下载安装包…（源 ${index + 1}/${candidates.length}：${candidate.id}）` : '正在下载安装包…';
+    updateState.progress = 0;
+    updateState.downloadedBytes = 0;
+    return downloadFromSource(candidate, expectSha).then((size) => {
+      updateState.downloaded = true;
+      updateState.status = 'idle';
+      updateState.downloadedBytes = size;
+      updateState.totalBytes = size;
+      updateState.downloadRate = 0;
+      updateState.etaSeconds = 0;
+      updateState.progress = 100;
+      updateState.error = null;
+      updateState.message = '安装包已就绪（校验通过）';
+      log(`[update] 下载完成 ${target} source=${candidate.id} sha256=${expectSha}`);
+      // 粘性源：把本次成功的源持久化到缓存，下次检查优先用它。
+      if (updateState.source !== candidate.id) {
+        updateState.source = candidate.id;
+        try {
+          const cached = JSON.parse(fs.readFileSync(UPDATE_CHECK_CACHE, 'utf8'));
+          cached.source = candidate.id;
+          fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(cached));
+        } catch (_) {}
+      }
+      return target;
+    }).catch(() => tryCandidates(index + 1));
+  };
+  return tryCandidates(0);
+}
 // 计算文件 SHA-256
 function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
