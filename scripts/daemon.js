@@ -564,9 +564,10 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.4.1：移除自动化收藏功能及其 workdaddy.dev 点赞接口（不再向原作者服务器发送
 //         本机标识）；面板拉伸治本——毛玻璃保留，改为面板自身布局/绘制隔离
 //         （contain）加拖拽期图层提升（will-change），CodeBuddy 重页面不再跟随重排。
-// SemVer 2.0.0：PATCH 只放修复；兼容新增功能用 MINOR（1.3.0 起按此执行）。
-const DAEMON_VERSION = '2.0.0';
-const DAEMON_BUILD_ID = 'release-2.0.0-binglan';
+// SemVer 2.0.1：PATCH 只放修复；兼容新增功能用 MINOR（1.3.0 起按此执行）。
+// 2.0.1：修复切换账号成功后误报「t is not defined」（inject.js render 作用域内未定义的翻译函数）。
+const DAEMON_VERSION = '2.0.1';
+const DAEMON_BUILD_ID = 'release-2.0.1-binglan';
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
