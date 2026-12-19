@@ -18418,6 +18418,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var autoCopy = r && r.autoCopy;
               var automationSync = r && r.automationSync;
               var officialAutomationSync = r && r.officialAutomationSync;
+              // 2.0.3：daemon 明确返回的非致命同步警告（如会话归属歧义）用黄色提示，
+              // 账号切换本身已成功，不再混在「切换失败」里。
+              if (r && r.syncWarning) toast(r.syncWarning, false, root, 'warning');
               var automationCopied = (automationSync && automationSync.copied || 0) + (officialAutomationSync && officialAutomationSync.copied || 0);
               var automationChanged = automationCopied + (officialAutomationSync && officialAutomationSync.updated || 0) + (officialAutomationSync && officialAutomationSync.removed || 0);
               var automationError = (automationSync && automationSync.error) || (officialAutomationSync && officialAutomationSync.error);
@@ -18429,17 +18432,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 // 兜底文案优先用 daemon 返回的 hint：codebuddy 走原生会话替换，切换即时生效
                 // （无需重启/刷新），"重启后生效"只适用于 WorkBuddy 文件替换且 CDP 刷新失败的场景。
                 toast(
-                  automationError ? '已切换为「' + (r.nickname || r.uid) + '」，' + automationError : r.reloaded
+                  automationError ? '已切换为「' + (r.nickname || r.uid) + '」，但' + automationError + '（不影响账号切换）' : r.reloaded
                     ? (automationChanged ? '已切换为「' + (r.nickname || r.uid) + '」，' + (typeof wbsTranslateString === 'function' ? wbsTranslateString('已同步定时任务', WBS_LANGUAGE) : '已同步定时任务') : autoCopy && autoCopy.jobId ? '已切换为「' + (r.nickname || r.uid) + '」，正在同步已标记会话…' : '已切换为「' + (r.nickname || r.uid) + '」，开始领取积分…')
                     : (r.hint || '已切换为「' + (r.nickname || r.uid) + '」，重启后生效'),
-                  !!automationError,
-                  root
+                  false,
+                  root,
+                  automationError ? 'warning' : undefined
                 );
               }
               if (autoCopy && autoCopy.jobId) pollAutoCopyJob(autoCopy.jobId, r.nickname || r.uid);
               setBuildTimeout(refresh, 1500);
             })
-            .catch(function (e) { toast('切换失败: ' + e.message, true, root); })
+            .catch(function (e) {
+              // 会话归属歧义（个人版/企业版共用官方 UID）是非致命的安全保护：
+              // 账号切换本身已成功，只是会话/定时任务同步被跳过。降级为警告，不再误报「切换失败」。
+              var msg = String((e && e.message) || e || '');
+              var ambiguous = (e && e.payload && e.payload.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT') ||
+                /共用官方会话 UID|无法可靠区分会话归属|WBS_AMBIGUOUS_SESSION_ACCOUNT/.test(msg);
+              if (ambiguous) {
+                toast('账号已切换，但会话/定时任务同步已跳过（个人版与企业版共用官方 UID，归属无法可靠区分）；账号备份和切换不受影响', false, root, 'warning');
+              } else {
+                toast('切换失败: ' + msg, true, root);
+              }
+            })
             .finally(function () { btn.disabled = false; btn.setAttribute('title', prevTitle || '切换'); });
         });
       });

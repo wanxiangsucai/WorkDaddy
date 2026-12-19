@@ -568,8 +568,11 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 2.0.1：修复切换账号成功后误报「t is not defined」（inject.js render 作用域内未定义的翻译函数）。
 // 2.0.2：自动更新下载加入多源回退——GitHub CDN 超时/断连/校验失败时自动切到 Gitee 镜像，
 //        候选来自 checkUpdate 收集的所有源；连接 15s、响应空闲 30s 超时即切源；成功源记为粘性优先。
-const DAEMON_VERSION = '2.0.2';
-const DAEMON_BUILD_ID = 'release-2.0.2-binglan';
+// 2.0.3：修复账号切换成功后仍误报「切换失败: 个人版与企业版共用官方会话 UID…」——
+//        登录文件写入成功后发生的会话归属歧义属于非致命安全保护，降级为黄色警告（同步已跳过），
+//        /api/switch 返回 200 + syncWarning，前端不再显示红色「切换失败」。
+const DAEMON_VERSION = '2.0.3';
+const DAEMON_BUILD_ID = 'release-2.0.3-binglan';
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
@@ -13726,6 +13729,8 @@ function handleApi(req, res) {
       if (!uid) return json(res, 400, { ok: false, error: '缺少 uid' });
       const releaseRendererReload = body.reload ? beginRendererReloadPriority() : null;
       let releaseAccountSwitch = null;
+      let switchCommitted = false; // 2.0.3：登录文件是否已成功写入；后续同步步骤失败不能反报「切换失败」
+      let committedAccount = null;
       try {
         // 只记录源账号；自动复制队列会在 renderer 刷新并完成组件注入后重新规划。
         // 不在这里预规划，否则大量会话的同步 SQLite/文件扫描会让切换界面长时间无响应。
@@ -13753,6 +13758,8 @@ function handleApi(req, res) {
         if (sessionAccountAmbiguous(sourceUid)) currentConversationId = '';
         if (sourceUid !== uid) await preserveAccountSwitchTheme(uid);
         const acct = await switchAccountForProfile(uid);
+        switchCommitted = true; // 登录文件已写入；从这里起的任何同步异常都只是附带步骤失败
+        committedAccount = acct;
         const hint = acct.nativeSwitched ? '原生登录态已切换，无需重启客户端' : '登录文件已切换，请刷新窗口使新账号生效';
         let automationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
         let officialAutomationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
@@ -13849,6 +13856,27 @@ function handleApi(req, res) {
             : (reloaded ? '已切换并触发窗口刷新' : hint),
         });
       } catch (e) {
+        // 2.0.3：登录文件已写入后才发生的「会话归属歧义」属于非致命安全保护——
+        // 账号切换成功，只是会话/定时任务同步被跳过。返回 200 + 警告，避免前端误报「切换失败」。
+        const ambiguous = (e && e.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT') ||
+          /共用官方会话 UID|无法可靠区分会话归属/.test(String(e && e.message || ''));
+        if (switchCommitted && ambiguous) {
+          log('[switch] 账号已切换，但会话同步因归属歧义被跳过（非致命）');
+          const acct = committedAccount || {};
+          return json(res, 200, {
+            ok: true,
+            uid: acct.uid || uid,
+            nickname: acct.nickname || '',
+            reloaded: false,
+            accountVerified: false,
+            restartRequired: true,
+            autoCopy: { total: 0 },
+            automationSync: { enabled: false, copied: 0, skipped: 0, total: 0 },
+            officialAutomationSync: { enabled: false, copied: 0, skipped: 0, total: 0 },
+            syncWarning: '会话/定时任务同步已跳过：个人版与企业版共用官方会话 UID，无法可靠区分归属；账号备份和切换不受影响',
+            hint: '登录文件已切换，需要重启 WorkBuddy 后生效',
+          });
+        }
         return json(res, 500, { ok: false, error: e.message });
       } finally {
         if (releaseRendererReload) releaseRendererReload();

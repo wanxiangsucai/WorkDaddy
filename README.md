@@ -1,14 +1,15 @@
-# WorkDaddy 冰蓝版 (bl-v2.0.2)
+# WorkDaddy 冰蓝版 (bl-v2.0.3)
 
 WorkBuddy / CodeBuddy 桌面端增强助手社区维护分支，基于 Ghost64847/WorkDaddy 1.4.1 修复构建。
 
 - 品牌：WorkDaddy / WorkDaddy AI / CodeDaddy CN / CodeDaddy（「冰蓝」仅为版本号）
-- 当前版本：冰蓝V2.0.2，英文版本串 `bl-v2.0.2`
-- 安装包下载：GitHub Releases https://github.com/wanxiangsucai/WorkDaddy/releases/tag/bl-v2.0.2
+- 当前版本：冰蓝V2.0.3，英文版本串 `bl-v2.0.3`
+- 安装包下载：GitHub Releases https://github.com/wanxiangsucai/WorkDaddy/releases/tag/bl-v2.0.3
 
 ## 本版修复
 
-- 自动更新下载加入多源回退：GitHub CDN 连接超时 / 断连 / 校验失败时自动切换到 Gitee 镜像；连接 15s、响应空闲 30s 超时即切下一源，成功源记为粘性优先。修复 GitHub `connect ETIMEDOUT` 导致更新卡死的问题。
+- 修复切换账号成功后仍弹红色「切换失败: 个人版与企业版共用官方会话 UID，无法可靠区分会话归属」的误报：登录文件写入成功后再发生的会话归属歧义属于非致命安全保护，现在降级为黄色警告（提示会话/定时任务同步已跳过，账号切换与备份正常）；`/api/switch` 返回 200 + `syncWarning`，前端不再误报切换失败。
+- 承袭 2.0.2：自动更新下载加入多源回退——GitHub CDN 连接超时 / 断连 / 校验失败时自动切到 Gitee 镜像；连接 15s、响应空闲 30s 超时即切下一源，成功源记为粘性优先。修复 GitHub `connect ETIMEDOUT` 导致更新卡死的问题。
 - 承袭 2.0.1：修复 WorkBuddy 5.13+ 切换账号成功后误报「切换失败: t is not defined」的问题（账号面板 render 作用域内调用了未定义的翻译函数 `t`）。
 - 承袭 2.0.0：账号面板 `LOGOUT_SVG` 未定义导致右侧机器人按钮点击无反应
 - 承袭 2.0.0：账号卡片 `CREDIT_ICON` 未定义导致统计正常但账号列表空白
@@ -18,4 +19,4 @@ WorkBuddy / CodeBuddy 桌面端增强助手社区维护分支，基于 Ghost6484
 ## 构建
 
 要求 Node.js >= 22、Git Bash、Inno Setup 6、Python、Go 1.24+。
-运行仓库内的 `scripts/build-win-release.ps1` 总构建脚本（传 `-Version bl-v2.0.2` 与 Git Bash 路径），产物输出到 `release/windows/`。
+运行仓库内的 `scripts/build-win-release.ps1` 总构建脚本（传 `-Version bl-v2.0.3` 与 Git Bash 路径），产物输出到 `release/windows/`。
