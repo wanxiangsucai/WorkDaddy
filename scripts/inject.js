@@ -18261,6 +18261,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 但当前窗口仍由旧身份支撑；这里只提示并让用户主动重启，不在 /api/switch
     // 内自动退出客户端（遵循正常切号不重启客户端的约定，#6）。
     function showSwitchRestartModal() {
+      // 主面板作用域没有 t()；这里局部定义安全翻译函数，避免重启弹窗内部
+      // 抛 ReferenceError 被 /api/switch 的 catch 误报成「切换失败: t is not defined」。
+      function t(s) { return typeof wbsTranslateString === 'function' ? wbsTranslateString(s, WBS_LANGUAGE) : s; }
       var existing = document.getElementById('wbs-switch-restart-modal');
       if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
       var mask = document.createElement('div');

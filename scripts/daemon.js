@@ -571,8 +571,11 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 2.0.3：修复账号切换成功后仍误报「切换失败: 个人版与企业版共用官方会话 UID…」——
 //        登录文件写入成功后发生的会话归属歧义属于非致命安全保护，降级为黄色警告（同步已跳过），
 //        /api/switch 返回 200 + syncWarning，前端不再显示红色「切换失败」。
-const DAEMON_VERSION = '2.0.3';
-const DAEMON_BUILD_ID = 'release-2.0.3-binglan';
+// 2.0.4：修复切换账号时 daemon 返回 restartRequired 后「需要重启 WorkBuddy」弹窗抛
+//        ReferenceError: t is not defined——showSwitchRestartModal 作用域没有定义 t，
+//        异常被 /api/switch 的 catch 接住误报「切换失败: t is not defined」；改为弹窗内局部安全翻译函数。
+const DAEMON_VERSION = '2.0.4';
+const DAEMON_BUILD_ID = 'release-2.0.4-binglan';
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
