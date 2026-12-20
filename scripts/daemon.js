@@ -574,8 +574,14 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 2.0.4：修复切换账号时 daemon 返回 restartRequired 后「需要重启 WorkBuddy」弹窗抛
 //        ReferenceError: t is not defined——showSwitchRestartModal 作用域没有定义 t，
 //        异常被 /api/switch 的 catch 接住误报「切换失败: t is not defined」；改为弹窗内局部安全翻译函数。
-const DAEMON_VERSION = '2.0.4';
-const DAEMON_BUILD_ID = 'release-2.0.4-binglan';
+// 2.0.5：修复「点了切换完全没反应」——会话同步任务长期持锁时 /api/switch 被整体拒掉。
+//        根因：账号身份歧义（个人版与企业版共用官方 UID）让会话复制 worker 反复抛错重试，
+//        sessionCopyLocks 不释放，assertAccountSwitchIdle 抛「会话同步尚未完成」；
+//        且 getAccountUids 遍历全部账号，单个歧义账号会让官方定时任务同步整体失败。
+//        修复：歧义账号在复制/官方同步路径上跳过而非抛错；账号切换改为「先等待同步，超时后
+//        丢弃排队任务并优先放行」，不再无限期拒绝。
+const DAEMON_VERSION = '2.0.5';
+const DAEMON_BUILD_ID = 'release-2.0.5-binglan';
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
   // Public source metadata is shared; compatibility and installed tasks stay profile-specific.
@@ -4156,9 +4162,56 @@ async function assertSessionSyncIdle(sessionIds = []) {
   if (busy) throw new Error('当前账号有会话仍在运行，请等待完成或停止后再同步');
 }
 
-async function assertAccountSwitchIdle() {
+// 2.0.5：会话同步忙碌时不再立即拒绝切换。
+// 旧行为（立即抛「会话同步尚未完成，请稍后切换账号」）在同步任务卡住时
+// （例如账号身份歧义导致 worker 反复重试）会让 /api/switch 长期返回错误，
+// 表现为「点了切换完全没反应」。
+// 新行为：先短暂等待同步自然结束；超时后丢弃尚未开始的排队任务并放行切换。
+// 会话复制是可重试的，而用户的切换意图更重要——切换成功后复制会按需重新规划。
+const ACCOUNT_SWITCH_WAIT_TIMEOUT_MS = 4000;
+const ACCOUNT_SWITCH_POLL_MS = 250;
+
+function autoCopyBusy() {
+  return autoCopyWorkerRunning || autoCopyQueue.length > 0 || sessionCopyLocks.size > 0;
+}
+
+function dropQueuedAutoCopyJobs(reason) {
+  const dropped = autoCopyQueue.splice(0, autoCopyQueue.length);
+  dropped.forEach((item) => {
+    try {
+      if (item.job) {
+        item.job.status = 'cancelled';
+        item.job.error = reason;
+        item.job.finishedAt = Date.now();
+      }
+      if (typeof item.complete === 'function') item.complete(item.job);
+    } catch (_) {}
+  });
+  if (dropped.length) {
+    log(`[switch] ${reason}：已丢弃 ${dropped.length} 个未开始的会话同步任务`);
+  }
+}
+
+async function assertAccountSwitchIdle(options = {}) {
   if (accountSwitchInProgress) throw new Error('账号正在切换，请稍后重试');
-  if (autoCopyWorkerRunning || autoCopyQueue.length || sessionCopyLocks.size) throw new Error('会话同步尚未完成，请稍后切换账号');
+  // 默认仍是严格互斥门：会话删除、个性化设置等路径依赖它避免竞态，
+  // 不能因为别的路径的等待策略而被放宽。
+  const waitForIdle = options.waitForIdle === true;
+  if (autoCopyBusy()) {
+    if (!waitForIdle) throw new Error('会话同步尚未完成，请稍后切换账号');
+    const deadline = Date.now() + ACCOUNT_SWITCH_WAIT_TIMEOUT_MS;
+    while (autoCopyBusy() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, ACCOUNT_SWITCH_POLL_MS));
+    }
+    if (autoCopyBusy()) {
+      // 仍在忙：排队中（尚未开始）的任务直接丢弃，运行中的任务不强行中断，
+      // 由 copySessionRecord 的跳过逻辑让它尽快自行收尾。
+      dropQueuedAutoCopyJobs('切换账号优先，已跳过排队中的会话同步');
+      if (autoCopyWorkerRunning || sessionCopyLocks.size) {
+        log('[switch] 会话同步仍在运行，但切换已优先放行');
+      }
+    }
+  }
   accountSwitchInProgress = true;
   return () => { accountSwitchInProgress = false; };
 }
@@ -5104,7 +5157,14 @@ const officialAutomationSyncEngine = PROFILE.kind === 'workbuddy'
   ? createOfficialAutomationSync({
     dataDir: DATA_DIR,
     db: SESSION_DB,
-    getAccountUids: () => listAccounts(DATA_DIR).map(account => assertSessionAccountIdentity(account.uid)),
+    // 2.0.5：单个账号身份歧义（个人版与企业版共用官方 UID）时跳过该账号，
+    // 不再让一个歧义账号把全部账号的官方定时任务同步一起拖垮（#歧义阻塞切换）。
+    getAccountUids: () => listAccounts(DATA_DIR)
+      .map(account => {
+        try { return assertSessionAccountIdentity(account.uid); }
+        catch (_) { return ''; }
+      })
+      .filter(Boolean),
   })
   : null;
 const CODEBUDDY_SESSIONS = PROFILE.kind === 'codebuddy' ? createCodeBuddySessionStore({
@@ -6137,8 +6197,18 @@ async function copySessionRecord(src, targetUid, options = {}) {
   const sourceUid = String(options.sourceUid || src.user_id || '').trim();
   targetUid = String(targetUid || '').trim();
   if (!sourceUid || !targetUid || sourceUid === targetUid) return { status: 'skipped', sourceId: src.id, targetId: src.id };
-  assertSessionAccountIdentity(sourceUid);
-  assertSessionAccountIdentity(targetUid);
+  // 2.0.5：源或目标账号身份歧义时跳过这条会话，而不是抛错让 worker 反复重试。
+  // 抛错会让 sessionCopyLocks 长时间不释放，进而把 /api/switch 全量拒掉
+  // （「会话同步尚未完成，请稍后切换账号」），表现为切换账号完全没反应。
+  try {
+    assertSessionAccountIdentity(sourceUid);
+    assertSessionAccountIdentity(targetUid);
+  } catch (error) {
+    if (error && error.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT') {
+      return { status: 'skipped', sourceId: src.id, targetId: src.id, reason: 'ambiguous-session-account' };
+    }
+    throw error;
+  }
   // Provenance, not matching titles/timestamps, identifies an existing copy.
   const lineageId = options.lineageId || getAutoCopySession(DATA_DIR, sourceUid, src.id).lineageId ||
     ensureAutoCopySession(DATA_DIR, sourceUid, src.id, { enabled: false });
@@ -7287,6 +7357,12 @@ const PUBLIC_API_PATHS = new Set([
   // 一键恢复重启：仅 loopback 可达，权限等同于本地 launcher；由用户在状态页确认触发，不静默执行。
   '/api/client/relaunch',
 ]);
+
+// 2.0.5：记录最近一次账号切换提交的时间戳。
+// /api/client/relaunch 由前端在切号后自动调用（无需用户确认），因此必须限定
+// 「刚切换完」才允许自动重启，避免该能力被任意本地页面滥用。
+let lastAccountSwitchAt = 0;
+const ACCOUNT_SWITCH_RELAUNCH_WINDOW_MS = 120000;
 
 function isAllowedApiOrigin(origin) {
   if (!origin) return true; // 本地 CLI/启动器请求没有 Origin
@@ -11557,6 +11633,16 @@ function handleApi(req, res) {
       return json(res, 409, { ok: false, error: '客户端未在运行，无需重启' });
     }
     return (async () => {
+      // 2.0.5：切号后前端会自动调用本接口完成重启（无需用户确认）。
+      // 带上 reason=account-switch 时校验「刚切换完」，避免该自动重启能力
+      // 被任意本地页面在任意时刻滥用；一键恢复（无 reason）保持原行为。
+      const body = await readBody(req).catch(() => ({}));
+      if (String((body && body.reason) || '') === 'account-switch') {
+        const since = Date.now() - lastAccountSwitchAt;
+        if (!lastAccountSwitchAt || since > ACCOUNT_SWITCH_RELAUNCH_WINDOW_MS) {
+          return json(res, 403, { ok: false, error: '当前没有待生效的账号切换，无需重启客户端' });
+        }
+      }
       // Electron is single-instance: spawning the executable while the
       // update-restarted process is still alive can silently hand the new
       // arguments to the old instance. Reuse the existing verified shutdown
@@ -13737,7 +13823,7 @@ function handleApi(req, res) {
       try {
         // 只记录源账号；自动复制队列会在 renderer 刷新并完成组件注入后重新规划。
         // 不在这里预规划，否则大量会话的同步 SQLite/文件扫描会让切换界面长时间无响应。
-        releaseAccountSwitch = await assertAccountSwitchIdle();
+        releaseAccountSwitch = await assertAccountSwitchIdle({ waitForIdle: true });
         const sourceAccount = currentAccount() || {};
         const sourceUid = String(sourceAccount.uid || '').trim();
         let currentConversationRow = null;
@@ -13763,6 +13849,9 @@ function handleApi(req, res) {
         const acct = await switchAccountForProfile(uid);
         switchCommitted = true; // 登录文件已写入；从这里起的任何同步异常都只是附带步骤失败
         committedAccount = acct;
+        // 2.0.5：记录切换提交时间，供 /api/client/relaunch 校验「刚切换完才允许重启」，
+        // 避免自动重启能力被任意本地页面滥用。
+        lastAccountSwitchAt = Date.now();
         const hint = acct.nativeSwitched ? '原生登录态已切换，无需重启客户端' : '登录文件已切换，请刷新窗口使新账号生效';
         let automationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
         let officialAutomationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };

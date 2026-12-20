@@ -67,6 +67,10 @@ const PROFILES = {
     modelsFile: path.join(home, '.workbuddy', 'models.json'),
     // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
     apiHost: 'https://www.codebuddy.cn',
+    // 2.0.5：Windows 实际运行的渲染进程是 WorkBuddy-app.exe（顶层 WorkBuddy.exe 只是启动器），
+    // 旧值只有 workbuddy.exe，导致客户端进程探测永远失败——/api/client/relaunch 误报
+    // 「客户端未在运行，无需重启」，一键重启按钮不可用。
+    binaryNames: ['workbuddy-app.exe', 'workbuddy.exe'],
     capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true, growthDaily: true },
     targetHints: ['workbuddy'],
   },
@@ -81,6 +85,9 @@ const PROFILES = {
     // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
     modelsFile: path.join(home, '.workbuddy-ai', 'models.json'),
     apiHost: 'https://www.workbuddy.ai',
+    // 2.0.5：同 workbuddy-cn，Windows 实际进程名是 WorkBuddyAI-app.exe，
+    // 顶层 WorkBuddyAI.exe 只是启动器，两者都纳入匹配以保证进程探测可用。
+    binaryNames: ['workbuddyai-app.exe', 'workbuddyai.exe'],
     capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true, growthDaily: false, builtinAutomations: false },
     targetHints: ['workbuddy ai', 'workbuddy'],
   },
@@ -120,11 +127,23 @@ const PROFILES = {
 
 function applyWorkBuddyTarget(profile, target) {
   if (!target || !target.configured || !target.binary) return profile;
+  // 2.0.5：官方客户端的进程名列表与 profile 默认值合并，而不是整体覆盖。
+  // 官方安装目录下同时存在启动器 WorkBuddy.exe 与实际渲染进程 WorkBuddy-app.exe，
+  // 目标配置里往往只记录了启动器名，覆盖后进程探测会匹配不到真实进程，
+  // 导致 /api/client/relaunch 误报「客户端未在运行」。
+  const mergeBinaryNames = (extra) => {
+    const merged = [];
+    for (const name of [...(profile.binaryNames || []), ...(extra || [])]) {
+      const key = String(name || '').trim().toLowerCase();
+      if (key && !merged.includes(key)) merged.push(key);
+    }
+    return merged;
+  };
   if (target.clientType === 'official') {
     return {
       ...profile,
       appPath: target.binary,
-      binaryNames: target.processNames || [path.basename(target.binary)],
+      binaryNames: mergeBinaryNames(target.processNames || [path.basename(target.binary)]),
       cdp: target.cdp || { mode: 'argument' },
       configuredTarget: true,
       customTarget: false,
@@ -142,7 +161,7 @@ function applyWorkBuddyTarget(profile, target) {
     apiHost: target.apiHost || '',
     capabilities: { ...profile.capabilities, ...(target.capabilities || {}) },
     targetHints: [...(target.targetHints || [])],
-    binaryNames: target.processNames || [target.processName || path.basename(target.binary)],
+    binaryNames: mergeBinaryNames(target.processNames || [target.processName || path.basename(target.binary)]),
     cdp: target.cdp || { mode: 'argument' },
     configuredTarget: true,
     customTarget: true,

@@ -18260,6 +18260,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // WorkBuddy 5.13+ 主进程不再重读外部写入的登录文件。切号文件虽已替换，
     // 但当前窗口仍由旧身份支撑；这里只提示并让用户主动重启，不在 /api/switch
     // 内自动退出客户端（遵循正常切号不重启客户端的约定，#6）。
+    // 2.0.5：切号后自动重启客户端，让左下角账号立即更新（用户无感，无需点确认）。
+    // 自动重启失败时才退回确认弹窗，由用户手动触发。
+    function autoRestartAfterSwitch(r) {
+      var nickname = (r && (r.nickname || r.uid)) || '';
+      toast('已切换为「' + nickname + '」，正在重启 WorkBuddy 使其生效…', false, root);
+      api('/api/client/relaunch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'account-switch' }) }).then(function (result) {
+        if (!result || !result.ok) throw new Error((result && result.error) || '请求失败');
+        toast('重启请求已发送，WorkBuddy 即将重新打开', false, root);
+      }).catch(function (err) {
+        var msg = String((err && err.message) || err || '');
+        toast('自动重启失败：' + msg + '，请手动重启 WorkBuddy', true, root);
+        // 兜底：仍给出可点击的重启入口。
+        showSwitchRestartModal();
+      });
+    }
+
     function showSwitchRestartModal() {
       // 主面板作用域没有 t()；这里局部定义安全翻译函数，避免重启弹窗内部
       // 抛 ReferenceError 被 /api/switch 的 catch 误报成「切换失败: t is not defined」。
@@ -18290,10 +18306,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         later.disabled = true;
         status.className = 'wbs-switch-restart-status is-pending';
         status.textContent = t('正在重启客户端…');
-        api('/api/client/relaunch', { method: 'POST' }).then(function (result) {
-          if (!result || !result.ok) throw new Error((result && result.error) || '请求失败');
-          status.className = 'wbs-switch-restart-status is-pending';
-          status.textContent = t('重启请求已发送，请等待客户端重新打开');
+      api('/api/client/relaunch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'account-switch' }) }).then(function (result) {
+        if (!result || !result.ok) throw new Error((result && result.error) || '请求失败');
+        status.className = 'wbs-switch-restart-status is-pending';
+        status.textContent = t('重启请求已发送，请等待客户端重新打开');
           later.textContent = t('关闭');
           later.disabled = false;
         }).catch(function (err) {
@@ -18408,6 +18424,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           btn.disabled = true;
           var prevTitle = switchTitle;
           btn.setAttribute('title', '切换中…');
+          // 2.0.5：会话同步未结束时 daemon 会先等待再优先放行切换（最长数秒），
+          // 这里给一个明确的等待提示，避免用户以为点击没反应。
+          var switchWaitTimer = setBuildTimeout(function () {
+            toast('正在等待会话同步收尾，稍后完成切换…', false, root);
+          }, 1200);
           api('/api/switch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -18418,6 +18439,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             }),
           })
             .then(function (r) {
+              clearTimeout(switchWaitTimer);
+              removeTimer(buildTimeouts, switchWaitTimer);
               var autoCopy = r && r.autoCopy;
               var automationSync = r && r.automationSync;
               var officialAutomationSync = r && r.officialAutomationSync;
@@ -18427,10 +18450,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var automationCopied = (automationSync && automationSync.copied || 0) + (officialAutomationSync && officialAutomationSync.copied || 0);
               var automationChanged = automationCopied + (officialAutomationSync && officialAutomationSync.updated || 0) + (officialAutomationSync && officialAutomationSync.removed || 0);
               var automationError = (automationSync && automationSync.error) || (officialAutomationSync && officialAutomationSync.error);
-              // WorkBuddy 5.13+ 主进程不会重读登录文件：daemon 会返回 restartRequired，
-              // 此时必须提示用户重启，不能继续显示“已切换”的成功 toast。
+              // WorkBuddy 5.13+ 主进程不会重读登录文件：daemon 会返回 restartRequired。
+              // 2.0.5：不再弹窗打断——直接自动重启客户端完成切换，用户无感；
+              // 只有自动重启失败时才退回弹窗，让用户手动处理。
               if (r.restartRequired) {
-                showSwitchRestartModal();
+                autoRestartAfterSwitch(r);
               } else {
                 // 兜底文案优先用 daemon 返回的 hint：codebuddy 走原生会话替换，切换即时生效
                 // （无需重启/刷新），"重启后生效"只适用于 WorkBuddy 文件替换且 CDP 刷新失败的场景。
@@ -18447,6 +18471,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               setBuildTimeout(refresh, 1500);
             })
             .catch(function (e) {
+              clearTimeout(switchWaitTimer);
+              removeTimer(buildTimeouts, switchWaitTimer);
               // 会话归属歧义（个人版/企业版共用官方 UID）是非致命的安全保护：
               // 账号切换本身已成功，只是会话/定时任务同步被跳过。降级为警告，不再误报「切换失败」。
               var msg = String((e && e.message) || e || '');
@@ -18454,6 +18480,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 /共用官方会话 UID|无法可靠区分会话归属|WBS_AMBIGUOUS_SESSION_ACCOUNT/.test(msg);
               if (ambiguous) {
                 toast('账号已切换，但会话/定时任务同步已跳过（个人版与企业版共用官方 UID，归属无法可靠区分）；账号备份和切换不受影响', false, root, 'warning');
+              } else if (/会话同步尚未完成/.test(msg)) {
+                // 2.0.5：daemon 已改为等待后优先放行，这条只在极端情况下仍出现；
+                // 属于「稍后重试」而非切换失败，用黄色提示。
+                toast('会话同步尚未收尾，切换被推迟：' + msg + '，请稍后重试', false, root, 'warning');
               } else {
                 toast('切换失败: ' + msg, true, root);
               }
